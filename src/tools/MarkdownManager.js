@@ -1,11 +1,15 @@
 import { StorageService, STORAGE_KEYS } from '../core/storage.js';
 import { events } from '../core/events.js';
-import { renderMarkdownToHtml } from '../core/markdownRenderer.js';
+import {
+  renderMarkdownToHtml,
+  resolveRelativeMarkdownPath
+} from '../core/markdownRenderer.js';
 import {
   createButton,
   createInput,
   createTextarea,
   createBadge,
+  createMarkdownEditor,
   Modal,
   Toast,
   getIcon
@@ -222,6 +226,27 @@ export function interpolateTemplate(templateContent = '', valuesMap = {}) {
  */
 function buildStandaloneHtmlDocument(title, markdownContent) {
   const renderedBody = renderMarkdownToHtml(markdownContent);
+  const hasMermaid = renderedBody.includes('data-mermaid-block="true"');
+  const mermaidScript = hasMermaid
+    ? `
+  <script type="module">
+    import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+    mermaid.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'strict' });
+    const blocks = document.querySelectorAll('[data-mermaid-block="true"]');
+    let idx = 0;
+    for (const block of blocks) {
+      const code = block.querySelector('.ag-mermaid-source code')?.textContent?.trim();
+      const target = block.querySelector('.ag-mermaid-diagram');
+      if (!code || !target) continue;
+      try {
+        const { svg } = await mermaid.render('export-mmd-' + (++idx), code);
+        target.innerHTML = svg;
+      } catch (err) {
+        block.querySelector('.ag-mermaid-source')?.classList.remove('hidden');
+      }
+    }
+  </script>`
+    : '';
   return `<!DOCTYPE html>
 <html lang="es">
 <head>
@@ -299,13 +324,17 @@ function buildStandaloneHtmlDocument(title, markdownContent) {
       border-top: 1px solid #e2e8f0;
       margin: 24px 0;
     }
+    .hidden { display: none; }
+    .ag-mermaid-toolbar { display: none; }
+    .ag-mermaid-diagram { margin: 16px 0; text-align: center; }
+    .ag-mermaid-diagram svg { max-width: 100%; height: auto; }
     @media print {
       body { padding: 12px; max-width: 100%; }
     }
   </style>
 </head>
 <body>
-  ${renderedBody}
+  ${renderedBody}${mermaidScript}
 </body>
 </html>`;
 }
@@ -337,6 +366,7 @@ export const MarkdownManagerTool = {
   mount(container) {
     let state = loadMarkdownState();
     let viewMode = 'split'; // 'split' | 'editor' | 'preview'
+    let activeMarkdownEditor = null;
     let explorerCollapsed = false;
     let searchQuery = '';
 
@@ -433,7 +463,11 @@ export const MarkdownManagerTool = {
         btn.addEventListener('click', () => {
           viewMode = m.id;
           renderViewSwitch();
-          renderWorkspaceEditor();
+          if (activeMarkdownEditor) {
+            activeMarkdownEditor.setMode(m.id);
+          } else {
+            renderWorkspaceEditor();
+          }
         });
         viewSwitch.appendChild(btn);
       });
@@ -785,10 +819,112 @@ export const MarkdownManagerTool = {
       });
     }
 
+    function getFileVirtualPath(file) {
+      if (!file) return '';
+      if (!file.folderId) return file.name;
+      const folderPath = getFolderPathString(file.folderId).replace(/^\/+/, '');
+      return folderPath ? `${folderPath}/${file.name}` : file.name;
+    }
+
+    function expandAncestorFolders(folderId) {
+      if (!folderId) return;
+      const expanded = new Set(state.expandedFolderIds || []);
+      let curr = state.folders.find((f) => f.id === folderId);
+      let guard = 0;
+      let changed = false;
+      while (curr && guard < 20) {
+        if (!expanded.has(curr.id)) {
+          expanded.add(curr.id);
+          changed = true;
+        }
+        curr = state.folders.find((f) => f.id === curr.parentId);
+        guard++;
+      }
+      if (changed) {
+        state.expandedFolderIds = Array.from(expanded);
+      }
+    }
+
+    function findVirtualFileForLink(resolvedPath = '') {
+      const cleanTarget = String(resolvedPath || '').replace(/^\/+/, '').trim();
+      if (!cleanTarget) return null;
+
+      const candidates = [cleanTarget];
+      if (!/\.(md|markdown)$/i.test(cleanTarget)) {
+        candidates.push(`${cleanTarget}.md`, `${cleanTarget}.markdown`);
+      }
+
+      // 1. Coincidencia por ruta virtual completa (carpeta/archivo.md)
+      for (const cand of candidates) {
+        const lower = cand.toLowerCase();
+        const byPath = state.files.find((f) => getFileVirtualPath(f).toLowerCase() === lower);
+        if (byPath) return byPath;
+      }
+
+      // 2. Coincidencia por sufijo de ruta virtual
+      for (const cand of candidates) {
+        const suffix = `/${cand.toLowerCase()}`;
+        const bySuffix = state.files.find((f) =>
+          getFileVirtualPath(f).toLowerCase().endsWith(suffix)
+        );
+        if (bySuffix) return bySuffix;
+      }
+
+      // 3. Coincidencia por nombre de archivo
+      const targetBase = cleanTarget.split('/').pop().toLowerCase();
+      const baseCandidates = [targetBase];
+      if (!/\.(md|markdown)$/i.test(targetBase)) {
+        baseCandidates.push(`${targetBase}.md`, `${targetBase}.markdown`);
+      }
+      return state.files.find((f) => baseCandidates.includes(f.name.toLowerCase())) || null;
+    }
+
+    function handleMarkdownLinkClick(activeFile, rawHref) {
+      const currentPath = getFileVirtualPath(activeFile);
+      const resolved = resolveRelativeMarkdownPath(currentPath, rawHref);
+
+      if (resolved.isAnchorOnly) {
+        if (resolved.hash && activeMarkdownEditor) {
+          const found = activeMarkdownEditor.scrollToAnchor(resolved.hash);
+          if (!found) {
+            Toast.info(`Sección no encontrada: #${resolved.hash}`);
+          }
+        }
+        return;
+      }
+
+      const targetFile = findVirtualFileForLink(resolved.path);
+      if (!targetFile) {
+        Toast.warning(`Documento no encontrado: ${resolved.path || rawHref}`);
+        return;
+      }
+
+      if (targetFile.id === state.activeFileId) {
+        if (resolved.hash && activeMarkdownEditor) {
+          activeMarkdownEditor.scrollToAnchor(resolved.hash);
+        }
+        return;
+      }
+
+      state.activeFileId = targetFile.id;
+      expandAncestorFolders(targetFile.folderId);
+      saveMarkdownState(state);
+      renderExplorerTree();
+      renderWorkspaceEditor(resolved.hash);
+    }
+
+    function destroyActiveMarkdownEditor() {
+      if (activeMarkdownEditor) {
+        activeMarkdownEditor.destroy?.();
+        activeMarkdownEditor = null;
+      }
+    }
+
     /**
-     * Renderiza el editor Markdown y la vista previa en tiempo real
+     * Renderiza el visor/editor Markdown compartido (MarkdownEditor.js)
      */
-    function renderWorkspaceEditor() {
+    function renderWorkspaceEditor(initialAnchor = '') {
+      destroyActiveMarkdownEditor();
       workspaceRight.innerHTML = '';
       const activeFile = getActiveFile();
 
@@ -826,7 +962,7 @@ export const MarkdownManagerTool = {
         return;
       }
 
-      // Cabecera del archivo activo + barra rápida de sintaxis Markdown
+      // Cabecera con ruta del archivo activo
       const fileHeader = document.createElement('div');
       fileHeader.className =
         'px-4 py-2 bg-slate-900/60 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2 shrink-0';
@@ -843,118 +979,36 @@ export const MarkdownManagerTool = {
         )}</span>
       `;
 
-      const quickFormatBar = document.createElement('div');
-      quickFormatBar.className = 'flex flex-wrap items-center gap-1';
+      fileHeader.appendChild(pathInfo);
 
-      let textareaEl = null;
-      let previewContentEl = null;
-      let wordCountBadge = null;
-
-      function insertSnippet(prefix, suffix = '', sample = 'texto') {
-        if (!textareaEl) return;
-        const start = textareaEl.selectionStart || 0;
-        const end = textareaEl.selectionEnd || 0;
-        const current = textareaEl.value;
-        const selected = current.slice(start, end) || sample;
-        const replacement = `${prefix}${selected}${suffix}`;
-        textareaEl.value = current.slice(0, start) + replacement + current.slice(end);
-        activeFile.content = textareaEl.value;
-        activeFile.updatedAt = new Date().toISOString();
-        StorageService.set(STORAGE_KEYS.MARKDOWN_MANAGER, state);
-        updateLivePreview();
-        textareaEl.focus();
-      }
-
-      [
-        { label: 'H1', fn: () => insertSnippet('# ', '', 'Título') },
-        { label: 'H2', fn: () => insertSnippet('## ', '', 'Subtítulo') },
-        { label: 'B', fn: () => insertSnippet('**', '**', 'negrita') },
-        { label: 'I', fn: () => insertSnippet('*', '*', 'cursiva') },
-        { label: 'Code', fn: () => insertSnippet('```javascript\n', '\n```', '// código') },
-        { label: 'Check', fn: () => insertSnippet('- [ ] ', '', 'Tarea pendiente') },
-        {
-          label: 'Tabla',
-          fn: () =>
-            insertSnippet(
-              '\n| Columna 1 | Columna 2 |\n| :--- | :--- |\n| Valor 1 | Valor 2 |\n',
-              '',
-              ''
-            )
-        }
-      ].forEach((tool) => {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.textContent = tool.label;
-        b.className =
-          'px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[11px] font-mono text-slate-200 border border-slate-700 cursor-pointer';
-        b.addEventListener('click', tool.fn);
-        quickFormatBar.appendChild(b);
+      activeMarkdownEditor = createMarkdownEditor({
+        value: activeFile.content,
+        mode: viewMode,
+        lineNumbers: true,
+        centeredPreview: false,
+        showFormatBar: true,
+        showWordCount: true,
+        showModeSwitch: false,
+        showPreviewHeader: true,
+        previewSubtitle: 'Auto-guardado en localStorage',
+        placeholder: 'Escribe tu contenido Markdown aquí...',
+        onChange: (nextVal) => {
+          activeFile.content = nextVal;
+          activeFile.updatedAt = new Date().toISOString();
+          StorageService.set(STORAGE_KEYS.MARKDOWN_MANAGER, state);
+        },
+        onModeChange: (nextMode) => {
+          viewMode = nextMode;
+          renderViewSwitch();
+        },
+        onNavigateLink: ({ href }) => handleMarkdownLinkClick(activeFile, href)
       });
 
-      wordCountBadge = createBadge({ text: '0 palabras', variant: 'default' });
-      quickFormatBar.appendChild(wordCountBadge);
+      workspaceRight.append(fileHeader, activeMarkdownEditor.element);
 
-      fileHeader.append(pathInfo, quickFormatBar);
-
-      // Área dividida: Editor y/o Vista Previa en Tiempo Real
-      const contentGrid = document.createElement('div');
-      contentGrid.className = `flex-1 min-h-0 grid ${
-        viewMode === 'split' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'
-      } divide-y lg:divide-y-0 lg:divide-x divide-slate-800/80 overflow-hidden`;
-
-      // Panel Editor
-      const editorPane = document.createElement('div');
-      editorPane.className = `flex flex-col min-h-0 h-full overflow-hidden p-3 ${
-        viewMode === 'preview' ? 'hidden' : ''
-      }`;
-
-      textareaEl = document.createElement('textarea');
-      textareaEl.value = activeFile.content;
-      textareaEl.placeholder = 'Escribe tu contenido Markdown aquí...';
-      textareaEl.className =
-        'w-full flex-1 bg-slate-950/90 border border-slate-800 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 rounded-xl p-3.5 font-mono text-xs text-slate-100 leading-relaxed outline-none resize-none custom-scrollbar';
-
-      editorPane.appendChild(textareaEl);
-
-      // Panel Vista Previa
-      const previewPane = document.createElement('div');
-      previewPane.className = `flex flex-col min-h-0 h-full overflow-hidden bg-slate-950/40 ${
-        viewMode === 'editor' ? 'hidden' : ''
-      }`;
-
-      const previewHeader = document.createElement('div');
-      previewHeader.className =
-        'px-4 py-1.5 bg-slate-900/50 border-b border-slate-800/70 flex items-center justify-between text-[11px] text-slate-400 shrink-0';
-      previewHeader.innerHTML = `
-        <span class="flex items-center gap-1.5 font-semibold text-slate-300">
-          <span class="text-indigo-400">${getIcon('eye')}</span>
-          <span>Vista Previa en Tiempo Real</span>
-        </span>
-        <span class="font-mono text-[10px]">Auto-guardado en localStorage</span>
-      `;
-
-      previewContentEl = document.createElement('div');
-      previewContentEl.className = 'flex-1 overflow-y-auto custom-scrollbar p-4';
-
-      previewPane.append(previewHeader, previewContentEl);
-
-      function updateLivePreview() {
-        const text = textareaEl.value;
-        const words = text.trim() ? text.trim().split(/\s+/).length : 0;
-        wordCountBadge.textContent = `${words} palabra${words === 1 ? '' : 's'}`;
-        previewContentEl.innerHTML = renderMarkdownToHtml(text);
+      if (initialAnchor) {
+        activeMarkdownEditor.scrollToAnchor(initialAnchor);
       }
-
-      textareaEl.addEventListener('input', () => {
-        activeFile.content = textareaEl.value;
-        activeFile.updatedAt = new Date().toISOString();
-        StorageService.set(STORAGE_KEYS.MARKDOWN_MANAGER, state);
-        updateLivePreview();
-      });
-
-      updateLivePreview();
-      contentGrid.append(editorPane, previewPane);
-      workspaceRight.append(fileHeader, contentGrid);
     }
 
     /**
@@ -1709,5 +1763,9 @@ export const MarkdownManagerTool = {
 
     renderExplorerTree();
     renderWorkspaceEditor();
+
+    return () => {
+      destroyActiveMarkdownEditor();
+    };
   }
 };
