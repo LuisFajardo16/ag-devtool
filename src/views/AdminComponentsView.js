@@ -7,6 +7,7 @@ import {
   createTextarea,
   createBlockEditor,
   createCodeEditor,
+  createMarkdownEditor,
   Modal,
   Toast
 } from '../components/ui/index.js';
@@ -424,6 +425,62 @@ export function renderAdminComponentsCatalog(container) {
     createCard({
       header: '8. Editor de Código con Resaltado (CodeEditor.js)',
       body: codeEditorBody,
+      className: 'lg:col-span-2'
+    })
+  );
+
+  // 9. SECCIÓN: VISOR / EDITOR MARKDOWN COMPARTIDO (MarkdownEditor.js) — Ancho completo
+  const mdEditorBody = document.createElement('div');
+  mdEditorBody.className = 'space-y-3';
+  mdEditorBody.innerHTML = `
+    <p class="text-xs text-slate-400">
+      Componente compartido <code>createMarkdownEditor()</code> usado por <strong>File Manager</strong> y <strong>Markdown Manager</strong>: soporta modos <code>Preview</code>, <code>Edición</code> y <code>Dividido</code>, enlaces relativos entre archivos <code>.md</code> (incluyendo código inline en tablas y <code>#anclas</code>) y renderizado interactivo de diagramas <strong>Mermaid</strong>.
+    </p>
+  `;
+
+  const mdDemoStage = document.createElement('div');
+  mdDemoStage.className = 'h-[420px] rounded-xl border border-slate-800 overflow-hidden flex flex-col';
+
+  const demoMarkdownEditor = createMarkdownEditor({
+    mode: 'split',
+    showModeSwitch: true,
+    showFormatBar: true,
+    showWordCount: true,
+    centeredPreview: false,
+    value: `# Demo Markdown Compartido
+
+Documento con enlace relativo [auth-rbac.md](../auth-rbac.md) y salto a [#diagrama-er](#diagrama-er).
+
+| Tabla | Documento | Owner |
+| :--- | :--- | :--- |
+| [\`amenities\`](catalogos-config.md#amenities) | catalogos-config.md | amenities |
+
+## Diagrama ER
+
+\`\`\`mermaid
+erDiagram
+  users ||--o{ roles : "asigna"
+  users {
+    uuid id PK
+    text email
+  }
+  roles {
+    uuid id PK
+    text name
+  }
+\`\`\``,
+    onNavigateLink: ({ href }) => {
+      Toast.info(`Navegación interna interceptada: ${href}`);
+    }
+  });
+
+  mdDemoStage.appendChild(demoMarkdownEditor.element);
+  mdEditorBody.appendChild(mdDemoStage);
+
+  grid.appendChild(
+    createCard({
+      header: '9. Visor y Editor Markdown Compartido con Mermaid (MarkdownEditor.js)',
+      body: mdEditorBody,
       className: 'lg:col-span-2'
     })
   );
