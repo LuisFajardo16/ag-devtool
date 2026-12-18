@@ -8,3 +8,4 @@ export { createInput, createTextarea } from './Input.js';
 export { Toast } from './Toast.js';
 export { createBlockEditor, BLOCK_TYPES, TEXT_COLORS } from './BlockEditor.js';
 export { createCodeEditor } from './CodeEditor.js';
+export { createMarkdownEditor } from './MarkdownEditor.js';

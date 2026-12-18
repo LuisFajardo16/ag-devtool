@@ -1,6 +1,6 @@
 import { StorageService, STORAGE_KEYS } from '../core/storage.js';
 import { FileHandleStore } from '../core/fileHandleStore.js';
-import { renderMarkdownToHtml } from '../core/markdownRenderer.js';
+import { resolveRelativeMarkdownPath } from '../core/markdownRenderer.js';
 import { detectLanguageFromFilename, escapeHtml } from '../core/syntaxHighlighter.js';
 import {
   createButton,
@@ -8,6 +8,7 @@ import {
   createBadge,
   createDropdown,
   createCodeEditor,
+  createMarkdownEditor,
   Modal,
   Toast,
   getIcon
@@ -348,6 +349,63 @@ function findFileByPath(nodes = [], targetPath) {
   return null;
 }
 
+function collectAllFiles(nodes = [], out = []) {
+  for (const item of nodes) {
+    if (item.type === 'file') {
+      out.push(item);
+    } else if (item.type === 'dir') {
+      collectAllFiles(item.children || [], out);
+    }
+  }
+  return out;
+}
+
+/**
+ * Busca un nodo de archivo en el árbol del workspace a partir de una ruta resuelta de enlace Markdown.
+ */
+function findFileNodeForMarkdownLink(nodes = [], resolvedPath = '', currentFilePath = '') {
+  const cleanTarget = String(resolvedPath || '').replace(/^\/+/, '').trim();
+  if (!cleanTarget) return null;
+
+  const allFiles = collectAllFiles(nodes);
+  const candidates = [cleanTarget];
+  if (!/\.(md|markdown)$/i.test(cleanTarget)) {
+    candidates.push(`${cleanTarget}.md`, `${cleanTarget}.markdown`);
+  }
+
+  // 1. Coincidencia exacta o insensible a mayúsculas por ruta completa
+  for (const cand of candidates) {
+    const lower = cand.toLowerCase();
+    const exact = allFiles.find((f) => f.path.toLowerCase() === lower);
+    if (exact) return exact;
+  }
+
+  // 2. Coincidencia por sufijo de ruta (útil si el enlace sube niveles relativos respecto a la raíz elegida)
+  for (const cand of candidates) {
+    const suffix = `/${cand.toLowerCase()}`;
+    const bySuffix = allFiles.find((f) => f.path.toLowerCase().endsWith(suffix));
+    if (bySuffix) return bySuffix;
+  }
+
+  // 3. Coincidencia por nombre de archivo, priorizando cercanía al directorio actual
+  const targetBase = cleanTarget.split('/').pop().toLowerCase();
+  const baseCandidates = [targetBase];
+  if (!/\.(md|markdown)$/i.test(targetBase)) {
+    baseCandidates.push(`${targetBase}.md`, `${targetBase}.markdown`);
+  }
+  const byName = allFiles.filter((f) => baseCandidates.includes(f.name.toLowerCase()));
+  if (byName.length === 1) return byName[0];
+  if (byName.length > 1) {
+    const currentDir = String(currentFilePath || '').split('/').slice(0, -1).join('/').toLowerCase();
+    const sameDir = byName.find(
+      (f) => f.path.split('/').slice(0, -1).join('/').toLowerCase() === currentDir
+    );
+    return sameDir || byName[0];
+  }
+
+  return null;
+}
+
 /**
  * Herramienta del Marketplace: File Manager con Workspaces
  */
@@ -369,6 +427,8 @@ export const FileManagerTool = {
     let savedFileContent = '';
     let isDirty = false;
     let mdViewMode = 'preview'; // 'preview' | 'editor' | 'split'
+    let activeMarkdownEditor = null;
+    let navHistory = [];
     let imageZoom = 100;
     let activeImageUrl = null;
     let isScanning = false;
@@ -539,13 +599,40 @@ export const FileManagerTool = {
       }
     }
 
+    function destroyActiveMarkdownEditor() {
+      if (activeMarkdownEditor) {
+        activeMarkdownEditor.destroy?.();
+        activeMarkdownEditor = null;
+      }
+    }
+
     function resetOpenFile() {
+      destroyActiveMarkdownEditor();
       revokeActiveImageUrl();
       activeFilePath = null;
       activeFileContent = '';
       savedFileContent = '';
       isDirty = false;
+      navHistory = [];
       imageZoom = 100;
+    }
+
+    function expandParentsForPath(wsId, filePath) {
+      if (!wsId || !filePath || !filePath.includes('/')) return;
+      const expandedSet = getExpandedSet(wsId);
+      const segments = filePath.split('/');
+      let acc = '';
+      let changed = false;
+      for (let idx = 0; idx < segments.length - 1; idx++) {
+        acc = acc ? `${acc}/${segments[idx]}` : segments[idx];
+        if (!expandedSet.has(acc)) {
+          expandedSet.add(acc);
+          changed = true;
+        }
+      }
+      if (changed) {
+        setExpandedSet(wsId, expandedSet);
+      }
     }
 
     function confirmDiscardIfDirty(onProceed) {
@@ -775,9 +862,19 @@ export const FileManagerTool = {
     // =========================================================================
     // LECTURA Y GUARDADO DE ARCHIVOS
     // =========================================================================
-    async function openFileNode(fileNode) {
+    async function openFileNode(fileNode, { anchor = '', pushHistory = false } = {}) {
       if (!fileNode) return;
-      if (fileNode.path === activeFilePath) return;
+      if (fileNode.path === activeFilePath) {
+        if (anchor && activeMarkdownEditor) {
+          const found = activeMarkdownEditor.scrollToAnchor(anchor);
+          if (!found) {
+            Toast.info(`Sección no encontrada en "${fileNode.name}": #${anchor}`);
+          }
+        }
+        return;
+      }
+
+      const previousPath = activeFilePath;
 
       confirmDiscardIfDirty(async () => {
         revokeActiveImageUrl();
@@ -788,11 +885,21 @@ export const FileManagerTool = {
             return;
           }
 
+          if (pushHistory && previousPath && previousPath !== fileNode.path) {
+            navHistory.push(previousPath);
+            if (navHistory.length > 30) navHistory.shift();
+          }
+
           activeFilePath = fileNode.path;
           fileNode.size = fileObj.size;
           fileNode.lastModified = fileObj.lastModified;
           fileNode.mimeType = fileObj.type;
           isDirty = false;
+
+          const activeWs = getActiveWorkspace();
+          if (activeWs) {
+            expandParentsForPath(activeWs.id, fileNode.path);
+          }
 
           if (fileNode.kind === 'image') {
             activeImageUrl = URL.createObjectURL(fileObj);
@@ -810,11 +917,59 @@ export const FileManagerTool = {
 
           renderSidebarTree();
           renderViewer();
+
+          if (anchor && activeMarkdownEditor) {
+            activeMarkdownEditor.scrollToAnchor(anchor);
+          }
         } catch (err) {
           console.error('[FileManager] Error abriendo archivo:', err);
           Toast.error('Error leyendo el archivo. Verifica permisos del directorio.');
         }
       });
+    }
+
+    function handleMarkdownLinkClick(currentFile, rawHref) {
+      const ws = getActiveWorkspace();
+      const rt = ws ? getRuntime(ws.id) : null;
+      if (!rt) return;
+
+      const resolved = resolveRelativeMarkdownPath(currentFile?.path || '', rawHref);
+      if (resolved.isAnchorOnly) {
+        if (resolved.hash && activeMarkdownEditor) {
+          const found = activeMarkdownEditor.scrollToAnchor(resolved.hash);
+          if (!found) {
+            Toast.info(`Sección no encontrada: #${resolved.hash}`);
+          }
+        }
+        return;
+      }
+
+      const targetNode = findFileNodeForMarkdownLink(
+        rt.nodes,
+        resolved.path,
+        currentFile?.path || ''
+      );
+      if (!targetNode) {
+        Toast.warning(`Archivo no encontrado en el workspace: ${resolved.path || rawHref}`);
+        return;
+      }
+
+      openFileNode(targetNode, { anchor: resolved.hash, pushHistory: true });
+    }
+
+    function navigateBackHistory() {
+      const ws = getActiveWorkspace();
+      const rt = ws ? getRuntime(ws.id) : null;
+      if (!rt || navHistory.length === 0) return;
+
+      const prevPath = navHistory.pop();
+      const targetNode = findFileByPath(rt.nodes, prevPath);
+      if (targetNode) {
+        openFileNode(targetNode, { pushHistory: false });
+      } else {
+        Toast.info('El archivo anterior ya no está disponible en el árbol.');
+        renderViewer();
+      }
     }
 
     async function saveActiveFile(fileNode) {
@@ -1415,6 +1570,7 @@ export const FileManagerTool = {
     }
 
     function renderViewer() {
+      destroyActiveMarkdownEditor();
       viewerArea.innerHTML = '';
       dirtyBadgeEl = null;
       saveBtnEl = null;
@@ -1680,12 +1836,36 @@ export const FileManagerTool = {
       }
 
       // =======================================================================
-      // 2) VISOR / EDITOR MARKDOWN (Preview | Edición | Dividido)
+      // 2) VISOR / EDITOR MARKDOWN COMPARTIDO (MarkdownEditor.js)
       // =======================================================================
       if (activeFile.kind === 'markdown') {
+        if (navHistory.length > 0) {
+          fileTitleBox.insertBefore(
+            createButton({
+              icon: 'chevronLeft',
+              variant: 'ghost',
+              size: 'xs',
+              title: 'Volver al archivo anterior',
+              onClick: () => navigateBackHistory()
+            }),
+            fileTitleBox.firstChild
+          );
+        }
+
         const modeSwitch = document.createElement('div');
         modeSwitch.className =
           'inline-flex items-center p-0.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px]';
+
+        const modeButtons = new Map();
+        const syncModeButtons = () => {
+          modeButtons.forEach((btn, id) => {
+            btn.className = `px-2.5 py-0.5 rounded-md font-medium transition-colors cursor-pointer ${
+              mdViewMode === id
+                ? 'bg-indigo-600 text-white'
+                : 'text-slate-400 hover:text-slate-200'
+            }`;
+          });
+        };
 
         [
           { id: 'preview', label: 'Preview' },
@@ -1695,17 +1875,15 @@ export const FileManagerTool = {
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.textContent = m.label;
-          btn.className = `px-2.5 py-0.5 rounded-md font-medium transition-colors cursor-pointer ${
-            mdViewMode === m.id
-              ? 'bg-indigo-600 text-white'
-              : 'text-slate-400 hover:text-slate-200'
-          }`;
           btn.addEventListener('click', () => {
             mdViewMode = m.id;
-            renderViewer();
+            syncModeButtons();
+            activeMarkdownEditor?.setMode(m.id);
           });
+          modeButtons.set(m.id, btn);
           modeSwitch.appendChild(btn);
         });
+        syncModeButtons();
 
         const copyBtn = createButton({
           label: 'Copiar',
@@ -1729,52 +1907,30 @@ export const FileManagerTool = {
 
         fileActions.append(modeSwitch, copyBtn, saveBtnEl);
 
-        const contentBody = document.createElement('div');
-        contentBody.className =
-          mdViewMode === 'split'
-            ? 'flex-1 grid grid-cols-1 lg:grid-cols-2 min-h-0 overflow-hidden divide-y lg:divide-y-0 lg:divide-x divide-slate-800/80'
-            : 'flex-1 flex flex-col min-h-0 overflow-hidden';
+        activeMarkdownEditor = createMarkdownEditor({
+          value: activeFileContent,
+          mode: mdViewMode,
+          lineNumbers: true,
+          centeredPreview: true,
+          showFormatBar: true,
+          showWordCount: true,
+          showModeSwitch: false,
+          showPreviewHeader: false,
+          placeholder: '# Escribe tu Markdown aquí...',
+          onChange: (val) => {
+            activeFileContent = val;
+            isDirty = activeFileContent !== savedFileContent;
+            updateDirtyIndicators();
+          },
+          onSave: () => saveActiveFile(activeFile),
+          onModeChange: (nextMode) => {
+            mdViewMode = nextMode;
+            syncModeButtons();
+          },
+          onNavigateLink: ({ href }) => handleMarkdownLinkClick(activeFile, href)
+        });
 
-        let previewEl = null;
-
-        if (mdViewMode === 'editor' || mdViewMode === 'split') {
-          const editorPane = document.createElement('div');
-          editorPane.className = 'flex-1 flex flex-col min-h-0 overflow-hidden p-2.5 bg-slate-950/60';
-
-          const mdEditor = createCodeEditor({
-            value: activeFileContent,
-            language: 'markdown',
-            lineNumbers: true,
-            autoResize: false,
-            placeholder: '# Escribe tu Markdown aquí...',
-            onChange: (val) => {
-              activeFileContent = val;
-              isDirty = activeFileContent !== savedFileContent;
-              updateDirtyIndicators();
-              if (previewEl) {
-                previewEl.innerHTML = renderMarkdownToHtml(activeFileContent);
-              }
-            },
-            onSave: () => saveActiveFile(activeFile)
-          });
-
-          editorPane.appendChild(mdEditor.element);
-          contentBody.appendChild(editorPane);
-        }
-
-        if (mdViewMode === 'preview' || mdViewMode === 'split') {
-          const previewWrap = document.createElement('div');
-          previewWrap.className = 'flex-1 overflow-y-auto custom-scrollbar p-5 sm:p-6 bg-slate-950/30';
-
-          previewEl = document.createElement('article');
-          previewEl.className = 'max-w-3xl mx-auto';
-          previewEl.innerHTML = renderMarkdownToHtml(activeFileContent);
-
-          previewWrap.appendChild(previewEl);
-          contentBody.appendChild(previewWrap);
-        }
-
-        viewerArea.appendChild(contentBody);
+        viewerArea.appendChild(activeMarkdownEditor.element);
         return;
       }
 
@@ -1865,6 +2021,7 @@ export const FileManagerTool = {
 
     return () => {
       destroyed = true;
+      destroyActiveMarkdownEditor();
       revokeActiveImageUrl();
     };
   }
